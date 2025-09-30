@@ -1,56 +1,56 @@
 package org.itsg;
 
-import static net.bytebuddy.matcher.ElementMatchers.isStatic;
-import static net.bytebuddy.matcher.ElementMatchers.nameStartsWith;
-import static net.bytebuddy.matcher.ElementMatchers.named;
-import static net.bytebuddy.matcher.ElementMatchers.takesArgument;
-import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
-
 import java.lang.instrument.Instrumentation;
-import java.time.Clock;
-import java.time.Instant;
-import java.time.ZoneId;
-import java.time.ZonedDateTime;
-import java.util.Optional;
-import net.bytebuddy.agent.builder.AgentBuilder;
-import net.bytebuddy.asm.Advice;
+import java.util.Collections;
+import net.bytebuddy.agent.builder.AgentBuilder.Default;
+import net.bytebuddy.agent.builder.AgentBuilder.InjectionStrategy.UsingUnsafe.OfFactory;
+import net.bytebuddy.agent.builder.AgentBuilder.InstallationListener;
+import net.bytebuddy.agent.builder.AgentBuilder.InstallationListener.StreamWriting;
+import net.bytebuddy.agent.builder.AgentBuilder.Listener;
+import net.bytebuddy.agent.builder.AgentBuilder.RedefinitionStrategy;
+import net.bytebuddy.agent.builder.AgentBuilder.TypeStrategy;
+import net.bytebuddy.dynamic.ClassFileLocator;
+import net.bytebuddy.dynamic.loading.ClassInjector;
+import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.matcher.ElementMatchers;
 
 public class FixedTimeAgent {
 
-    public static void premain(String agentArgs, Instrumentation inst) {
+    public static void premain(String agentArgs, Instrumentation inst) throws ClassNotFoundException {
 
-        System.out.println("FixedTimeAgent premain");
+        var isEnabled = isEnabled();
 
-        if (!isEnabled()) {
+        System.out.println("FixedTimeAgent premain: isEnabled=" + isEnabled);
+
+        if (!isEnabled) {
             return;
         }
 
-        final Instant fixedInstant = resolveFixedInstant()
-            .orElse(Instant.parse("2025-08-08T00:00:00Z"));
-
-        new AgentBuilder.Default()
-            .with(AgentBuilder.RedefinitionStrategy.RETRANSFORMATION)
-            .ignore(nameStartsWith("net.bytebuddy."))
-            .type(named("java.time.ZonedDateTime"))
-            .transform((builder, type, classLoader, module, protectionDomain) ->
-                           builder
-                               // Intercept ZonedDateTime.now(ZoneId)
-                               .method(isStatic()
-                                           .and(named("now"))
-                                           .and(takesArguments(1))
-                                           .and(takesArgument(0, named("java.time.ZoneId"))))
-                               .intercept(Advice.to(ZonedNowZoneAdvice.class))
-                               // Intercept ZonedDateTime.now(Clock)
-                               .method(isStatic()
-                                           .and(named("now"))
-                                           .and(takesArguments(1))
-                                           .and(takesArgument(0, named("java.time.Clock"))))
-                               .intercept(Advice.to(ZonedNowClockAdvice.class))
+        ClassInjector.UsingUnsafe.Factory factory = ClassInjector.UsingUnsafe.Factory.resolve(inst);
+        factory.make(null, null).injectRaw(
+            Collections.singletonMap(
+                ZonedNowNoArgInterceptor.class.getName(),
+                ClassFileLocator.ForClassLoader.read(ZonedNowNoArgInterceptor.class)
             )
-            .installOn(inst);
+        );
 
-        // Store fixed instant globally for advices
-        FixedHolder.FIXED = fixedInstant;
+        new Default()
+            .disableClassFormatChanges()
+            .with(RedefinitionStrategy.RETRANSFORMATION)
+            .with(new OfFactory(factory))
+            .with(StreamWriting.toSystemError())
+            .with(Listener.StreamWriting.toSystemError().withTransformationsOnly())
+            .with(InstallationListener.StreamWriting.toSystemError())
+            .ignore(ElementMatchers.none())
+            .assureReadEdgeFromAndTo(inst, Class.forName("java.time.ZonedDateTime"))
+            .with(TypeStrategy.Default.REDEFINE)
+            .type(ElementMatchers.named("java.time.ZonedDateTime"))
+            .transform((builder, type, cl, module, pd) -> builder
+                .method(ElementMatchers.named("now")
+                                       .and(ElementMatchers.isStatic())
+                                       .and(ElementMatchers.takesArguments(0).or(ElementMatchers.takesArguments(1))))
+                .intercept(MethodDelegation.to(ZonedNowNoArgInterceptor.class)))
+            .installOn(inst);
     }
 
     static boolean isEnabled() {
@@ -60,43 +60,4 @@ public class FixedTimeAgent {
         return (profiles != null && profiles.contains("fixed-time")) || "true".equalsIgnoreCase(flag);
     }
 
-    static Optional<Instant> resolveFixedInstant() {
-
-        String s = System.getProperty("fixed.time", System.getenv("FIXED_TIME"));
-        if (s == null || s.isBlank()) {
-            return Optional.empty();
-        }
-        return Optional.of(Instant.parse(s));
-    }
-
-    public static final class FixedHolder {
-
-        public static volatile Instant FIXED = null;
-    }
-
-    public static class ZonedNowZoneAdvice {
-
-        @Advice.OnMethodExit
-        static void exit(
-            @Advice.Argument(0) ZoneId zone,
-            @Advice.Return(readOnly = false) ZonedDateTime ret
-        ) {
-
-            System.out.println("ZonedNowZoneAdvice.exit: zone=" + zone);
-            ret = ZonedDateTime.ofInstant(FixedHolder.FIXED, zone);
-        }
-    }
-
-    public static class ZonedNowClockAdvice {
-
-        @Advice.OnMethodExit
-        static void exit(
-            @Advice.Argument(0) Clock clock,
-            @Advice.Return(readOnly = false) ZonedDateTime ret
-        ) {
-
-            System.out.println("ZonedNowClockAdvice.exit: clock=" + clock);
-            ret = ZonedDateTime.ofInstant(FixedHolder.FIXED, clock.getZone());
-        }
-    }
 }
